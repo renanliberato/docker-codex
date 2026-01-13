@@ -1,0 +1,556 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DOCKER_BIN="${SANDBOX_DOCKER_BIN:-docker}"
+IMAGE="${SANDBOX_IMAGE:-codex-sandbox:latest}"
+PREFIX="${SANDBOX_PREFIX:-codex-sbox}"
+LAST_SANDBOX_NAME=""
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+TEMPLATES_DIR="${ROOT_DIR}/dockerfiles"
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+warn() {
+  echo "warning: $*" >&2
+}
+
+is_interactive() {
+  [[ -t 0 ]]
+}
+
+has_fzf() {
+  command -v fzf >/dev/null 2>&1
+}
+
+prompt_input() {
+  local prompt="$1"
+  local default="${2:-}"
+  local value=""
+
+  if ! is_interactive; then
+    return 1
+  fi
+
+  if [[ -n "${default}" ]]; then
+    printf '%s [%s]: ' "${prompt}" "${default}" >&2
+    IFS= read -r -e value </dev/tty || return 1
+    if [[ -z "${value}" ]]; then
+      value="${default}"
+    fi
+  else
+    printf '%s: ' "${prompt}" >&2
+    IFS= read -r -e value </dev/tty || return 1
+  fi
+
+  printf '%s' "${value}"
+}
+
+prompt_select() {
+  local prompt="$1"
+  shift
+  local -a options=("$@")
+  local selection=""
+
+  if [[ "${#options[@]}" -eq 0 ]]; then
+    return 1
+  fi
+
+  if has_fzf; then
+    if ! selection="$(printf '%s\n' "${options[@]}" | fzf --prompt "${prompt}: " --height 40% --border --no-multi)"; then
+      return 1
+    fi
+  else
+    local i=1
+    echo "${prompt}:" >&2
+    for selection in "${options[@]}"; do
+      printf '%d) %s\n' "${i}" "${selection}" >&2
+      i=$((i + 1))
+    done
+    while true; do
+      printf 'Select an option [1-%d]: ' "${#options[@]}" >&2
+      local answer=""
+      IFS= read -r answer </dev/tty || return 1
+      if [[ "${answer}" =~ ^[0-9]+$ ]] && (( answer >= 1 && answer <= ${#options[@]} )); then
+        selection="${options[$((answer - 1))]}"
+        break
+      fi
+      echo "Invalid selection." >&2
+    done
+  fi
+
+  printf '%s' "${selection}"
+}
+
+expand_path() {
+  local path="$1"
+  if [[ "${path}" == "~"* ]]; then
+    printf '%s' "${path/#\~/${HOME}}"
+  else
+    printf '%s' "${path}"
+  fi
+}
+
+container_name() {
+  echo "${PREFIX}-$1"
+}
+
+usage() {
+  cat <<'EOF'
+Usage: sandbox <command> [args]
+
+Commands:
+  build --template NAME [--no-cache]    Build the sandbox image
+  create NAME [options] [-- run-args]   Create and start a sandbox container
+  session NAME [options] [-- run-args]  Create, run Codex, then cleanup
+  templates                             List available Dockerfile templates
+  list                                  List sandbox containers
+  shell NAME                            Open a shell in a sandbox
+  exec NAME -- <command...>             Run a command in a sandbox
+  codex NAME [args...]                  Run Codex with --dangerously-skip-sandbox
+  start NAME                            Start an existing sandbox
+  stop NAME                             Stop a sandbox
+  rm NAME [--force]                     Remove a sandbox
+  logs NAME                             Show sandbox logs
+
+Build options:
+  --no-cache           Do not use cached layers
+  --template NAME      Use a named Dockerfile template (required)
+
+Create options:
+  --workdir PATH        Mount PATH to /workspace (default: current dir)
+  --no-mount            Do not mount a workspace
+  --ssh                Mount ~/.ssh read-only
+  --ssh-agent           Forward SSH agent socket
+  --no-ssh              Disable SSH forwarding
+  --home-volume NAME    Use a named volume for /home/codex
+  --no-home-volume      Do not persist /home/codex
+  --template NAME       Use a named Dockerfile template for the image (required)
+EOF
+}
+
+image_repo() {
+  local image="${1}"
+  if [[ "${image##*/}" == *:* ]]; then
+    echo "${image%:*}"
+  else
+    echo "${image}"
+  fi
+}
+
+template_image() {
+  local template="${1}"
+  local repo
+  repo="$(image_repo "${IMAGE}")"
+  echo "${repo}:${template}"
+}
+
+list_templates() {
+  local templates
+  templates="$(get_templates)"
+  if [[ -z "${templates}" ]]; then
+    echo "no templates found"
+    return 0
+  fi
+  echo "${templates}"
+}
+
+get_templates() {
+  if [[ ! -d "${TEMPLATES_DIR}" ]]; then
+    return 0
+  fi
+
+  local found=0
+  local file
+  for file in "${TEMPLATES_DIR}"/Dockerfile.*; do
+    [[ -e "${file}" ]] || continue
+    found=1
+    echo "$(basename "${file}" | sed 's/^Dockerfile\.//')"
+  done
+
+  if [[ "${found}" -eq 0 ]]; then
+    return 0
+  fi
+}
+
+list_sandbox_names() {
+  local -a names=()
+  local line
+
+  while IFS= read -r line; do
+    [[ -n "${line}" ]] && names+=("${line}")
+  done < <("${DOCKER_BIN}" ps -a --filter "label=codex.sandbox=true" --format '{{.Label "codex.sandbox.name"}}')
+
+  if [[ "${#names[@]}" -gt 0 ]]; then
+    printf '%s\n' "${names[@]}"
+    return 0
+  fi
+
+  while IFS= read -r line; do
+    line="${line#${PREFIX}-}"
+    [[ -n "${line}" ]] && names+=("${line}")
+  done < <("${DOCKER_BIN}" ps -a --filter "label=codex.sandbox=true" --format '{{.Names}}')
+
+  printf '%s\n' "${names[@]}"
+}
+
+prompt_sandbox_name() {
+  local -a names=()
+  local name
+  while IFS= read -r name; do
+    [[ -n "${name}" ]] && names+=("${name}")
+  done < <(list_sandbox_names)
+
+  if [[ "${#names[@]}" -eq 0 ]]; then
+    return 1
+  fi
+
+  prompt_select "Sandbox" "${names[@]}"
+}
+
+resolve_template() {
+  local template="${1}"
+  local dockerfile="${TEMPLATES_DIR}/Dockerfile.${template}"
+  if [[ ! -f "${dockerfile}" ]]; then
+    die "unknown template '${template}'; run 'sandbox templates' to list options"
+  fi
+  echo "${dockerfile}"
+}
+
+copy_codex_auth() {
+  local container="${1}"
+  local host_auth="${HOME}/.codex/auth.json"
+
+  if [[ -f "${host_auth}" ]]; then
+    if ! "${DOCKER_BIN}" exec --user root "${container}" mkdir -p /home/codex/.codex; then
+      warn "failed to create /home/codex/.codex in ${container}"
+      return 0
+    fi
+    if ! "${DOCKER_BIN}" cp "${host_auth}" "${container}:/home/codex/.codex/auth.json"; then
+      warn "failed to copy ${host_auth} to ${container}"
+      return 0
+    fi
+    if ! "${DOCKER_BIN}" exec --user root "${container}" chown codex:codex /home/codex/.codex /home/codex/.codex/auth.json; then
+      warn "failed to set ownership for /home/codex/.codex in ${container}"
+      return 0
+    fi
+    if ! "${DOCKER_BIN}" exec --user root "${container}" chmod 700 /home/codex/.codex; then
+      warn "failed to chmod /home/codex/.codex in ${container}"
+      return 0
+    fi
+    if ! "${DOCKER_BIN}" exec --user root "${container}" chmod 600 /home/codex/.codex/auth.json; then
+      warn "failed to chmod /home/codex/.codex/auth.json in ${container}"
+      return 0
+    fi
+  elif [[ -e "${host_auth}" ]]; then
+    warn "${host_auth} exists but is not a regular file; skipping"
+  fi
+}
+
+build_image() {
+  local -a build_args
+  build_args=()
+  local no_cache=0
+  local template=""
+  local dockerfile=""
+  local image="${IMAGE}"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --no-cache) no_cache=1; shift;;
+      --template) template="$2"; shift 2;;
+      *) die "unknown option: $1";;
+    esac
+  done
+
+  if [[ -z "${template}" ]]; then
+    die "template required; use --template NAME"
+  fi
+
+  dockerfile="$(resolve_template "${template}")"
+  image="$(template_image "${template}")"
+
+  if [[ -n "${FLUTTER_CHANNEL:-}" ]]; then
+    build_args+=(--build-arg "FLUTTER_CHANNEL=${FLUTTER_CHANNEL}")
+  fi
+  if [[ -n "${FLUTTER_GIT_URL:-}" ]]; then
+    build_args+=(--build-arg "FLUTTER_GIT_URL=${FLUTTER_GIT_URL}")
+  fi
+  if [[ -n "${CODEX_CLI_PACKAGE:-}" ]]; then
+    build_args+=(--build-arg "CODEX_CLI_PACKAGE=${CODEX_CLI_PACKAGE}")
+  fi
+  if [[ -n "${SANDBOX_UID:-}" ]]; then
+    build_args+=(--build-arg "UID=${SANDBOX_UID}")
+  fi
+  if [[ -n "${SANDBOX_GID:-}" ]]; then
+    build_args+=(--build-arg "GID=${SANDBOX_GID}")
+  fi
+
+  if [[ "$no_cache" -eq 1 ]]; then
+    build_args+=(--no-cache)
+  fi
+
+  if [[ "${#build_args[@]}" -gt 0 ]]; then
+    "${DOCKER_BIN}" build "${build_args[@]}" -f "${dockerfile}" -t "${image}" "${ROOT_DIR}"
+  else
+    "${DOCKER_BIN}" build -f "${dockerfile}" -t "${image}" "${ROOT_DIR}"
+  fi
+}
+
+create_sandbox() {
+  local name="${1:-}"
+  shift || true
+  if [[ -z "$name" ]]; then
+    if is_interactive; then
+      name="$(prompt_input "Sandbox name")" || die "create requires a NAME"
+      [[ -n "$name" ]] || die "create requires a NAME"
+    else
+      die "create requires a NAME"
+    fi
+  fi
+  LAST_SANDBOX_NAME="${name}"
+
+  local template=""
+
+  local container
+  container="$(container_name "${name}")"
+
+  if "${DOCKER_BIN}" container inspect "${container}" >/dev/null 2>&1; then
+    die "container ${container} already exists"
+  fi
+
+  local workdir="${SANDBOX_WORKDIR:-$PWD}"
+  local workdir_set=0
+  if [[ -n "${SANDBOX_WORKDIR:-}" ]]; then
+    workdir_set=1
+  fi
+  local mount_workdir=1
+  local mount_workdir_set=0
+  local ssh_mode="auto"
+  local use_home_volume=1
+  local home_volume=""
+  local image="${IMAGE}"
+  local -a extra_run_args
+  extra_run_args=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --workdir) workdir="$2"; workdir_set=1; shift 2;;
+      --no-mount) mount_workdir=0; mount_workdir_set=1; shift;;
+      --ssh) ssh_mode="keys"; shift;;
+      --ssh-agent) ssh_mode="agent"; shift;;
+      --no-ssh) ssh_mode="none"; shift;;
+      --home-volume) home_volume="$2"; use_home_volume=1; shift 2;;
+      --no-home-volume) use_home_volume=0; shift;;
+      --template) template="$2"; shift 2;;
+      --) shift; extra_run_args=("$@"); break;;
+      *) die "unknown option: $1";;
+    esac
+  done
+
+  if [[ "${mount_workdir}" -eq 1 && "${workdir_set}" -eq 0 && "${mount_workdir_set}" -eq 0 ]] && is_interactive; then
+    workdir="$(prompt_input "Workspace path to mount" "${workdir}")" || die "workdir input cancelled"
+    workdir="$(expand_path "${workdir}")"
+  fi
+
+  if [[ -z "${template}" ]] && is_interactive; then
+    local -a templates=()
+    local t
+    while IFS= read -r t; do
+      [[ -n "${t}" ]] && templates+=("${t}")
+    done < <(get_templates)
+    if [[ "${#templates[@]}" -eq 0 ]]; then
+      die "no templates found; run 'sandbox templates' or add Dockerfile.*"
+    fi
+    template="$(prompt_select "Template" "${templates[@]}")" || die "template selection cancelled"
+  fi
+
+  if [[ -z "${template}" ]]; then
+    die "template required; use --template NAME"
+  fi
+
+  resolve_template "${template}" >/dev/null
+  image="$(template_image "${template}")"
+
+  if ! "${DOCKER_BIN}" image inspect "${image}" >/dev/null 2>&1; then
+    die "image ${image} not found; run 'sandbox build --template ${template}' first"
+  fi
+
+  local run_args=(
+    --detach
+    --name "${container}"
+    --label "codex.sandbox=true"
+    --label "codex.sandbox.name=${name}"
+    --init
+  )
+
+  if [[ "$mount_workdir" -eq 1 ]]; then
+    run_args+=(-v "${workdir}:/workspace:delegated" -w /workspace)
+  fi
+
+  if [[ "$use_home_volume" -eq 1 ]]; then
+    if [[ -z "$home_volume" ]]; then
+      home_volume="codex-home-${name}"
+    fi
+    run_args+=(-v "${home_volume}:/home/codex")
+  fi
+
+  if [[ -f "${HOME}/.gitconfig" ]]; then
+    run_args+=(-v "${HOME}/.gitconfig:/home/codex/.gitconfig:ro")
+  fi
+
+  if [[ "$ssh_mode" == "agent" || ( "$ssh_mode" == "auto" && -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK:-}" ) ]]; then
+    run_args+=(-v "${SSH_AUTH_SOCK}:/ssh-agent" -e "SSH_AUTH_SOCK=/ssh-agent")
+  elif [[ "$ssh_mode" == "keys" || ( "$ssh_mode" == "auto" && -d "${HOME}/.ssh" ) ]]; then
+    run_args+=(-v "${HOME}/.ssh:/home/codex/.ssh:ro")
+  elif [[ "$ssh_mode" != "none" ]]; then
+    warn "SSH forwarding requested but no agent or ~/.ssh found"
+  fi
+
+  if [[ "${#extra_run_args[@]}" -gt 0 ]]; then
+    run_args+=("${extra_run_args[@]}")
+  fi
+
+  "${DOCKER_BIN}" run "${run_args[@]}" "${image}" sleep infinity
+  copy_codex_auth "${container}"
+}
+
+list_sandboxes() {
+  "${DOCKER_BIN}" ps -a \
+    --filter "label=codex.sandbox=true" \
+    --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"
+}
+
+shell_sandbox() {
+  local name="${1:-}"
+  if [[ -z "$name" ]]; then
+    if is_interactive; then
+      name="$(prompt_sandbox_name)" || die "no sandboxes found"
+    else
+      die "shell requires a NAME"
+    fi
+  fi
+  "${DOCKER_BIN}" exec -it "$(container_name "${name}")" bash
+}
+
+exec_sandbox() {
+  local name="${1:-}"
+  shift || true
+  [[ -n "$name" ]] || die "exec requires a NAME"
+  [[ "${1:-}" == "--" ]] && shift
+  [[ $# -gt 0 ]] || die "exec requires a command"
+  "${DOCKER_BIN}" exec -it "$(container_name "${name}")" "$@"
+}
+
+codex_sandbox() {
+  local name="${1:-}"
+  shift || true
+  [[ -n "$name" ]] || die "codex requires a NAME"
+  [[ "${1:-}" == "--" ]] && shift
+  "${DOCKER_BIN}" exec -it "$(container_name "${name}")" codex --dangerously-skip-sandbox "$@"
+}
+
+start_sandbox() {
+  local name="${1:-}"
+  if [[ -z "$name" ]]; then
+    if is_interactive; then
+      name="$(prompt_sandbox_name)" || die "no sandboxes found"
+    else
+      die "start requires a NAME"
+    fi
+  fi
+  "${DOCKER_BIN}" start "$(container_name "${name}")"
+}
+
+stop_sandbox() {
+  local name="${1:-}"
+  if [[ -z "$name" ]]; then
+    if is_interactive; then
+      name="$(prompt_sandbox_name)" || die "no sandboxes found"
+    else
+      die "stop requires a NAME"
+    fi
+  fi
+  "${DOCKER_BIN}" stop "$(container_name "${name}")"
+}
+
+rm_sandbox() {
+  local name="${1:-}"
+  shift || true
+  if [[ -z "$name" ]]; then
+    if is_interactive; then
+      name="$(prompt_sandbox_name)" || die "no sandboxes found"
+    else
+      die "rm requires a NAME"
+    fi
+  fi
+  local force=0
+  if [[ "${1:-}" == "--force" ]]; then
+    force=1
+  fi
+
+  if [[ "$force" -eq 1 ]]; then
+    "${DOCKER_BIN}" rm -f "$(container_name "${name}")"
+  else
+    "${DOCKER_BIN}" rm "$(container_name "${name}")"
+  fi
+}
+
+logs_sandbox() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "logs requires a NAME"
+  "${DOCKER_BIN}" logs "$(container_name "${name}")"
+}
+
+cleanup_sandbox() {
+  local container="${1:-}"
+  [[ -n "${container}" ]] || return 0
+  "${DOCKER_BIN}" stop "${container}" >/dev/null 2>&1 || true
+  "${DOCKER_BIN}" rm "${container}" >/dev/null 2>&1 || true
+}
+
+session_sandbox() {
+  create_sandbox "$@"
+  local name="${LAST_SANDBOX_NAME:-}"
+  [[ -n "${name}" ]] || die "session requires a NAME"
+  local container
+  container="$(container_name "${name}")"
+  trap "cleanup_sandbox \"${container}\"" EXIT INT TERM
+
+  local exit_code=0
+  set +e
+  "${DOCKER_BIN}" exec -it "${container}" bash -lc "codex --dangerously-bypass-approvals-and-sandbox"
+  exit_code=$?
+  set -e
+
+  trap - EXIT INT TERM
+  cleanup_sandbox "${container}"
+  return "${exit_code}"
+}
+
+main() {
+  local cmd="${1:-}"
+  shift || true
+
+  case "$cmd" in
+    build) build_image "$@";;
+    create) create_sandbox "$@";;
+    session) session_sandbox "$@";;
+    templates) list_templates;;
+    list) list_sandboxes;;
+    shell) shell_sandbox "$@";;
+    exec) exec_sandbox "$@";;
+    codex) codex_sandbox "$@";;
+    start) start_sandbox "$@";;
+    stop) stop_sandbox "$@";;
+    rm) rm_sandbox "$@";;
+    logs) logs_sandbox "$@";;
+    -h|--help|"") usage;;
+    *) die "unknown command: $cmd";;
+  esac
+}
+
+main "$@"
